@@ -20,6 +20,7 @@ from qgis.core import (
     QgsWkbTypes,
 )
 
+from .fault_blocks import segment_crosses_any
 from .helpers import GridSpec
 
 
@@ -149,6 +150,7 @@ def local_gridder_impl(
     point_blocks: np.ndarray,
     nodata_mask: np.ndarray,
     feedback=None,
+    segments: np.ndarray | None = None,
 ) -> np.ndarray:
     """Interpolate samples onto adjacent grid nodes within one grid step."""
     if feedback is not None:
@@ -160,6 +162,7 @@ def local_gridder_impl(
         point_blocks,
         nodata_mask,
         feedback=feedback,
+        segments=segments,
     )
 
 
@@ -170,8 +173,16 @@ def tanh_idw(
     point_blocks: np.ndarray,
     nodata_mask: np.ndarray,
     feedback=None,
+    segments: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Fill nodes from samples within a one-step square window."""
+    """Fill nodes from samples within a one-step square window.
+
+    A sample contributes only when it belongs to the node's block *and* the
+    straight line from the node to the sample does not cross a fault trace.
+    The second test is required for faults that end inside the grid: such a
+    fault does not separate two connected components, so both sides share one
+    block id even though they must not share data.
+    """
     rows = gridspec.nrows
     cols = gridspec.ncols
     step = gridspec.step
@@ -232,8 +243,14 @@ def tanh_idw(
                 if block_by_fid.get(fid, -1) != node_block:
                     continue
                 point = data.point()
-                cand_x.append(float(point.x()))
-                cand_y.append(float(point.y()))
+                px = float(point.x())
+                py = float(point.y())
+                if segments is not None and segment_crosses_any(
+                    (x, y), (px, py), segments
+                ):
+                    continue
+                cand_x.append(px)
+                cand_y.append(py)
                 cand_z.append(z)
 
             if not cand_x:

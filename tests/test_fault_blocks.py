@@ -1,3 +1,4 @@
+import numpy as np
 from qgis.core import QgsFeature, QgsGeometry, QgsVectorLayer
 
 from faulted_surface_gridder.algorithms.fault_blocks import build_fault_blocks
@@ -64,3 +65,35 @@ def test_diagonal_fault_line_separates_blocks():
 
     blocks = build_fault_blocks(spec, layer, None)
     assert blocks.block_ids[5, 2] != blocks.block_ids[5, 8]
+
+
+def test_fault_gap_marks_nodata_band_around_trace():
+    spec = GridSpec(0.0, 0.0, 11, 11, 1.0)
+    layer = _line_layer(["LINESTRING (5.5 -1, 5.5 11)"])
+
+    # By default the off-node trace only blocks edges; no node is NoData.
+    default = build_fault_blocks(spec, layer, None)
+    assert not default.barrier.any()
+    assert default.blocked_h[:, 5].all()
+
+    # A gap of 1.0 marks nodes within half a cell of the trace.
+    gapped = build_fault_blocks(spec, layer, None, fault_gap=1.0)
+    assert gapped.barrier[:, 5].all()
+    assert gapped.barrier[:, 6].all()
+    assert not gapped.barrier[:, 4].any()
+    assert not gapped.barrier[:, 7].any()
+    assert gapped.blocked_h[:, 5].all()
+
+
+def test_fault_blocks_keep_trace_segments():
+    spec = GridSpec(0.0, 0.0, 11, 11, 1.0)
+    layer = _line_layer(
+        [
+            "LINESTRING (5.03 -1, 5.03 11)",
+            "LINESTRING (2 2, 8 2)",
+        ]
+    )
+
+    blocks = build_fault_blocks(spec, layer, None)
+    assert blocks.segments.shape == (2, 4)
+    np.testing.assert_allclose(blocks.segments[0], [5.03, -1, 5.03, 11])

@@ -125,11 +125,44 @@ def test_off_node_fault_prevents_cross_fault_contribution(gridspec):
         blocks.block_ids,
         point_blocks,
         blocks.barrier,
+        segments=blocks.segments,
     )
     # Node (row=3, col=1) is at (2, 2).  The right-side sample is inside the
     # square window but must not contribute across the fault.
     assert result[3, 1] == pytest.approx(10.0)
     assert result[3, 2] == pytest.approx(20.0)
+
+
+def test_partial_fault_prevents_cross_fault_contribution():
+    # A fault that ends inside the grid does not split the grid into two
+    # connected components, so both sides share a block id.  The line-of-sight
+    # test must still keep their samples apart.
+    spec = GridSpec(0.0, 0.0, 11, 11, 1.0)
+    fault = _line_layer(["LINESTRING (5.03 -1, 5.03 5.5)"])
+    points = _point_layer([(4.0, 5.0, 10.0), (6.0, 5.0, 20.0)])
+    samples = build_point_samples(points, "z")
+    blocks = build_fault_blocks(spec, fault, np.zeros((11, 11), dtype=bool))
+
+    # Both sides of the fault are one connected block.
+    assert blocks.block_ids[5, 4] == blocks.block_ids[5, 6]
+
+    point_blocks = assign_point_blocks(
+        samples.xs, samples.ys, samples.fids, spec, blocks
+    )
+    result = local_gridder_impl(
+        spec,
+        samples,
+        blocks.block_ids,
+        point_blocks,
+        blocks.barrier,
+        segments=blocks.segments,
+    )
+
+    # Node (row=5, col=5) is at (5, 5) on the left of the trace; the right
+    # sample is within one step but its connecting line crosses the fault.
+    assert result[5, 5] == pytest.approx(10.0)
+    assert result[5, 4] == pytest.approx(10.0)
+    assert result[5, 6] == pytest.approx(20.0)
 
 
 def test_point_on_fault_is_ambiguous(gridspec):
@@ -279,6 +312,36 @@ def test_process_algorithm_writes_fault_split(tmp_path):
     # The bottom row is more than one step from every sample.
     assert np.isnan(result[4, 0])
     assert np.isnan(result[4, 3])
+
+
+def test_process_algorithm_partial_fault_does_not_leak(tmp_path):
+    # The fault ends at y=4, so the grid remains one connected block around
+    # its tip.  Data on each side must still not be mixed.
+    points = _point_layer([(2.0, 6.0, 10.0), (4.0, 6.0, 20.0)])
+    fault = _line_layer(["LINESTRING (3 4, 3 8)"])
+    result = _run_algorithm(tmp_path, points, FAULT_LINES=fault)
+
+    assert result[1, 1] == pytest.approx(10.0)
+    assert result[1, 2] == pytest.approx(20.0)
+
+
+def test_process_algorithm_fault_gap_creates_nodata_band(tmp_path):
+    # The trace lies midway between two node columns.  By default those nodes
+    # are live and only the edge between them is blocked; with a gap they
+    # become NoData.
+    points = _point_layer([(2.0, 4.0, 10.0), (6.0, 4.0, 20.0)])
+    fault = _line_layer(["LINESTRING (5 0, 5 8)"])
+
+    plain = _run_algorithm(
+        tmp_path / "plain", points, FAULT_LINES=fault
+    )
+    gapped = _run_algorithm(
+        tmp_path / "gap", points, FAULT_LINES=fault, FAULT_GAP=2.0
+    )
+
+    assert np.isfinite(plain[:, 2]).any()
+    assert np.isnan(gapped[:, 2]).all()
+    assert np.isnan(gapped[:, 3]).all()
 
 
 def test_process_algorithm_georeferences_node_centres(tmp_path):

@@ -112,37 +112,140 @@ def _nearest_fill(values: np.ndarray) -> np.ndarray | None:
     return values[tuple(indices)]
 
 
+def _coarse_fine_block_reference(
+    coarse_spec: GridSpec,
+    fine_spec: GridSpec,
+    fine_block_ids: np.ndarray,
+    coarse_block_ids: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return the fine-grid block id at every coarse-grid node position.
+
+    Coarse nodes are normally a subset of the fine lattice, but they can be
+    offset when the fine dimension is not an exact multiple of the scale
+    factor.  The nearest fine node is therefore used rather than assuming a
+    stride of ``factor``.
+
+    ``coarse_block_ids``, when supplied, is used to reject values from coarse
+    blocks that merge several fine blocks (a short fault can disappear on a
+    coarse grid).  Such coarse values are not safe initial guesses for either
+    of the fine blocks.
+    """
+    rows = coarse_spec.nrows
+    cols = coarse_spec.ncols
+    coarse_x = coarse_spec.xmin + np.arange(cols) * coarse_spec.step
+    coarse_y = coarse_spec.top_y - np.arange(rows) * coarse_spec.step
+
+    col_idx = np.rint((coarse_x - fine_spec.xmin) / fine_spec.step).astype(int)
+    row_idx = np.rint((fine_spec.top_y - coarse_y) / fine_spec.step).astype(int)
+    valid_c = (col_idx >= 0) & (col_idx < fine_spec.ncols)
+    valid_r = (row_idx >= 0) & (row_idx < fine_spec.nrows)
+    if not valid_r.any() or not valid_c.any():
+        return np.full((rows, cols), -1, dtype=np.int32)
+
+    ci = np.clip(col_idx, 0, fine_spec.ncols - 1)
+    ri = np.clip(row_idx, 0, fine_spec.nrows - 1)
+    reference = fine_block_ids[np.ix_(ri, ci)].astype(np.int32, copy=True)
+    reference[~valid_r[:, None] | ~valid_c[None, :]] = -1
+
+    if coarse_block_ids is None:
+        return reference
+
+    coarse_block_ids = np.asarray(coarse_block_ids)
+    if coarse_block_ids.shape != (rows, cols):
+        raise ValueError("coarse_block_ids shape does not match coarse_spec")
+    valid = (reference >= 0) & (coarse_block_ids >= 0)
+    if not valid.any():
+        return np.full((rows, cols), -1, dtype=np.int32)
+
+    # A coarse label that covers more than one fine block is ambiguous and is
+    # discarded; unique labels are remapped to their fine-block id.
+    mapping: dict[int, set[int]] = {}
+    for coarse_id, fine_id in zip(coarse_block_ids[valid], reference[valid]):
+        mapping.setdefault(int(coarse_id), set()).add(int(fine_id))
+    result = np.full((rows, cols), -1, dtype=np.int32)
+    for coarse_id, fine_ids in mapping.items():
+        if len(fine_ids) == 1:
+            result[coarse_block_ids == coarse_id] = next(iter(fine_ids))
+    return result
+
+
 def upsample_grid(
     coarse_values: np.ndarray,
     coarse_spec: GridSpec,
     fine_spec: GridSpec,
+    fine_block_ids: np.ndarray | None = None,
+    coarse_block_ids: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Bilinearly upsample a coarse grid to ``fine_spec`` node coordinates.
 
     Returns ``None`` when the coarse grid has no finite values.  The
     interpolation is only used as an initial guess; the fine-grid solve still
     enforces the exact fault and NoData masks.
+
+    When ``fine_block_ids`` is supplied the interpolation is performed
+    separately for each block.  A coarse value is then only used to initialise
+    fine nodes in the same fault block, so the initial guess cannot carry a
+    value across a fault.  Fine blocks with no coarse support are left NaN and
+    fall back to their block mean in the solver.
     """
     coarse_values = np.asarray(coarse_values, dtype=float)
     if coarse_values.shape != (coarse_spec.nrows, coarse_spec.ncols):
         raise ValueError("coarse_values shape does not match coarse_spec")
-
-    filled = _nearest_fill(coarse_values)
-    if filled is None:
-        return None
 
     from scipy.ndimage import map_coordinates
 
     fine_x, fine_y = fine_spec.nodes()
     col_coords = (fine_x - coarse_spec.xmin) / coarse_spec.step
     row_coords = (coarse_spec.top_y - fine_y) / coarse_spec.step
-    return map_coordinates(
-        filled,
-        [row_coords, col_coords],
-        order=1,
-        mode="nearest",
-        prefilter=False,
+
+    if fine_block_ids is None:
+        filled = _nearest_fill(coarse_values)
+        if filled is None:
+            return None
+        return map_coordinates(
+            filled,
+            [row_coords, col_coords],
+            order=1,
+            mode="nearest",
+            prefilter=False,
+        )
+
+    fine_block_ids = np.asarray(fine_block_ids)
+    if fine_block_ids.shape != (fine_spec.nrows, fine_spec.ncols):
+        raise ValueError("fine_block_ids shape does not match fine_spec")
+
+    reference = _coarse_fine_block_reference(
+        coarse_spec, fine_spec, fine_block_ids, coarse_block_ids
     )
+    result = np.full(
+        (fine_spec.nrows, fine_spec.ncols), np.nan, dtype=float
+    )
+    for block in np.unique(reference):
+        if block < 0:
+            continue
+        target = fine_block_ids == block
+        if not target.any():
+            continue
+        block_values = np.where(
+            (reference == block) & np.isfinite(coarse_values),
+            coarse_values,
+            np.nan,
+        )
+        filled = _nearest_fill(block_values)
+        if filled is None:
+            continue
+        upsampled = map_coordinates(
+            filled,
+            [row_coords, col_coords],
+            order=1,
+            mode="nearest",
+            prefilter=False,
+        )
+        result[target] = upsampled[target]
+
+    if not np.isfinite(result).any():
+        return None
+    return result
 
 
 def _append_stencil_rows(
@@ -194,12 +297,19 @@ def build_least_squares_system(
     unknown: np.ndarray,
     blocked_h: np.ndarray,
     blocked_v: np.ndarray,
+    block_ids: np.ndarray,
 ) -> tuple[csr_matrix, np.ndarray]:
     """Assemble the sparse second-derivative least-squares system.
 
     ``values`` supplies the known node values.  ``active``, ``known`` and
     ``unknown`` are boolean node masks; known values are eliminated from the
     left-hand side and moved to the right-hand side.
+
+    A stencil is omitted when any of its nodes belongs to a different fault
+    block.  This is stricter than looking only at blocked edges: a trace that
+    passes exactly through a grid vertex can separate two diagonal nodes
+    without blocking any of the four edges of that cell, and the cross
+    derivative stencil would otherwise couple them.
     """
     rows = gridspec.nrows
     cols = gridspec.ncols
@@ -209,6 +319,8 @@ def build_least_squares_system(
         raise ValueError("blocked_h shape does not match gridspec")
     if blocked_v.shape != (max(rows - 1, 0), cols):
         raise ValueError("blocked_v shape does not match gridspec")
+    if block_ids.shape != (rows, cols):
+        raise ValueError("block_ids shape does not match gridspec")
 
     from scipy.sparse import csr_matrix
 
@@ -224,12 +336,17 @@ def build_least_squares_system(
     row_offset = 0
 
     # d_xx at (r, c): f[r, c-1] - 2 f[r, c] + f[r, c+1].
+    same_block = (
+        (block_ids[:, :-2] == block_ids[:, 1:-1])
+        & (block_ids[:, 1:-1] == block_ids[:, 2:])
+    )
     valid = (
         active[:, :-2]
         & active[:, 1:-1]
         & active[:, 2:]
         & ~blocked_h[:, :-1]
         & ~blocked_h[:, 1:]
+        & same_block
     )
     row_offset = _append_stencil_rows(
         valid,
@@ -254,12 +371,17 @@ def build_least_squares_system(
     )
 
     # d_yy at (r, c): f[r-1, c] - 2 f[r, c] + f[r+1, c].
+    same_block = (
+        (block_ids[:-2, :] == block_ids[1:-1, :])
+        & (block_ids[1:-1, :] == block_ids[2:, :])
+    )
     valid = (
         active[:-2, :]
         & active[1:-1, :]
         & active[2:, :]
         & ~blocked_v[:-1, :]
         & ~blocked_v[1:, :]
+        & same_block
     )
     row_offset = _append_stencil_rows(
         valid,
@@ -284,6 +406,11 @@ def build_least_squares_system(
     )
 
     # d_xy on a 2x2 cell: f[r,c] + f[r+1,c+1] - f[r+1,c] - f[r,c+1].
+    same_block = (
+        (block_ids[:-1, :-1] == block_ids[:-1, 1:])
+        & (block_ids[:-1, :-1] == block_ids[1:, :-1])
+        & (block_ids[:-1, :-1] == block_ids[1:, 1:])
+    )
     valid = (
         active[:-1, :-1]
         & active[:-1, 1:]
@@ -293,6 +420,7 @@ def build_least_squares_system(
         & ~blocked_h[1:, :]
         & ~blocked_v[:, :-1]
         & ~blocked_v[:, 1:]
+        & same_block
     )
     row_offset = _append_stencil_rows(
         valid,
@@ -446,6 +574,7 @@ def iterative_gridder_impl(
         solvable_unknown,
         blocked_h,
         blocked_v,
+        block_ids,
     )
 
     if matrix.shape[0] == 0:
@@ -474,14 +603,42 @@ def iterative_gridder_impl(
 
     from scipy.sparse.linalg import lsmr
 
-    x, istop, itn, normr, normar, norma, conda, normx = lsmr(
-        matrix,
-        rhs,
-        x0=x0,
-        atol=atol,
-        btol=atol,
-        maxiter=max_iterations,
-    )
+    # The stencils are block-local, so solve each fault block on its own.
+    # A single global solve can otherwise let a hard-to-converge block use up
+    # the iteration budget and change an unrelated block's under-converged
+    # result, which looks like leakage across the fault.
+    unknown_index = np.full((rows, cols), -1, dtype=np.int64)
+    unknown_index[solvable_unknown] = np.arange(n_unknown)
+    x = np.empty(n_unknown, dtype=float)
+    total_iterations = 0
+    did_not_converge = False
+
+    for block in np.unique(block_ids[solvable_unknown]):
+        if block < 0:
+            continue
+        block_cols = unknown_index[block_ids == block]
+        block_cols = block_cols[block_cols >= 0]
+        if block_cols.size == 0:
+            continue
+
+        block_rows = np.flatnonzero(
+            np.asarray(matrix[:, block_cols].getnnz(axis=1)).ravel()
+        )
+        if block_rows.size == 0:
+            x[block_cols] = x0[block_cols]
+            continue
+
+        x_block, istop, itn, *_ = lsmr(
+            matrix[block_rows][:, block_cols],
+            rhs[block_rows],
+            x0=x0[block_cols],
+            atol=atol,
+            btol=atol,
+            maxiter=max_iterations,
+        )
+        x[block_cols] = x_block
+        total_iterations += int(itn)
+        did_not_converge |= istop == 7
 
     result[solvable_unknown] = x
     result[~active] = np.nan
@@ -489,11 +646,12 @@ def iterative_gridder_impl(
     if feedback is not None:
         feedback.pushInfo(
             f"Iterative solve: {n_unknown} unknowns, {matrix.shape[0]} "
-            f"equations, {itn} lsmr iterations (istop={istop})"
+            f"equations, {total_iterations} lsmr iterations"
         )
-        if istop == 5:
+        if did_not_converge:
             feedback.pushWarning(
-                "lsmr reached the iteration limit before converging"
+                "lsmr reached the iteration limit before converging in at "
+                "least one fault block; increase Solver iterations"
             )
 
     return result

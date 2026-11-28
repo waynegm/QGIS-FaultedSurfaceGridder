@@ -263,6 +263,44 @@ def test_upsample_reproduces_linear_surface():
     )
 
 
+def test_upsample_grid_does_not_mix_fault_blocks():
+    fine = GridSpec(0.0, 0.0, 9, 9, 1.0)
+    coarse = coarsen_gridspec(fine, 2)
+
+    fine_blocks = np.zeros((9, 9), dtype=np.int32)
+    fine_blocks[:, 5:] = 1
+    coarse_values = np.where(
+        fine_blocks[::2, ::2] == 0, 10.0, 20.0
+    )
+
+    upsampled = upsample_grid(
+        coarse_values, coarse, fine, fine_block_ids=fine_blocks
+    )
+
+    np.testing.assert_allclose(upsampled[:, :5], 10.0)
+    np.testing.assert_allclose(upsampled[:, 5:], 20.0)
+
+
+def test_upsample_block_reference_handles_offset_lattice():
+    # 10 nodes at step 1 cannot be halved exactly: the coarse nodes sit on
+    # fine rows 1, 3, 5, 7 and 9, not 0, 2, 4, 6 and 8.
+    fine = GridSpec(0.0, 0.0, 10, 10, 1.0)
+    coarse = coarsen_gridspec(fine, 2)
+
+    fine_blocks = np.zeros((10, 10), dtype=np.int32)
+    fine_blocks[5:, :] = 1
+    coarse_values = np.where(
+        fine_blocks[1::2, ::2] == 0, 10.0, 20.0
+    )
+
+    upsampled = upsample_grid(
+        coarse_values, coarse, fine, fine_block_ids=fine_blocks
+    )
+
+    np.testing.assert_allclose(upsampled[:5, :], 10.0)
+    np.testing.assert_allclose(upsampled[5:, :], 20.0)
+
+
 def test_automatic_scale_count_respects_grid_size():
     assert resolve_scale_count(GridSpec(0, 0, 2, 2, 1.0), 0) == 1
     assert resolve_scale_count(GridSpec(0, 0, 9, 9, 1.0), 0) == 4
@@ -360,6 +398,39 @@ def test_process_algorithm_respects_fault_split(tmp_path):
     assert np.isnan(result[2, 2])
     np.testing.assert_allclose(result[:, :2], 10.0, atol=1e-4)
     np.testing.assert_allclose(result[:, 3:], 20.0, atol=1e-4)
+
+
+def test_process_algorithm_multiscale_isolates_blocks(tmp_path):
+    # A perturbation on one side of a spanning fault must not change the
+    # other side, even when the coarse-to-fine initial guess is used.
+    left = [(2.0, 2.0), (2.0, 14.0), (6.0, 8.0), (6.0, 6.0)]
+    right = [(10.0, 2.0), (10.0, 14.0), (14.0, 8.0), (14.0, 6.0)]
+    points = _point_layer([(x, y, 0.0) for x, y in left + right])
+    perturbed = _point_layer(
+        [(x, y, 0.0) for x, y in left]
+        + [
+            (x, y, 500.0 if i == 0 else 100.0)
+            for i, (x, y) in enumerate(right)
+        ]
+    )
+    fault = _line_layer(["LINESTRING (8.5 -1, 8.5 17)"])
+
+    base_dir = tmp_path / "base"
+    pert_dir = tmp_path / "pert"
+    base_dir.mkdir()
+    pert_dir.mkdir()
+    kwargs = dict(
+        FAULT_LINES=fault,
+        SCALES=2,
+        GRID_EXTENT=QgsRectangle(0, 0, 16, 16),
+        GRID_STEP=1.0,
+        ITERATIONS=50,
+    )
+    base = _run_algorithm(base_dir, points, **kwargs)
+    changed = _run_algorithm(pert_dir, perturbed, **kwargs)
+
+    np.testing.assert_allclose(base[:, :9], changed[:, :9], atol=1e-6)
+    assert np.any(np.abs(base[:, 9:] - changed[:, 9:]) > 1.0)
 
 
 def _polygon_layer(wkts, crs="EPSG:3857"):

@@ -29,6 +29,50 @@ class FaultBlocks:
     barrier: np.ndarray  # (rows, cols) bool, NoData nodes
     blocked_h: np.ndarray  # (rows, cols-1) bool, edge (r,c)-(r,c+1)
     blocked_v: np.ndarray  # (rows-1, cols) bool, edge (r,c)-(r+1,c)
+    # (n, 4) x1, y1, x2, y2 for every fault/heave boundary segment.  Used to
+    # reject cross-fault sample contributions that are not separated by a
+    # whole-grid connected component (partial faults and heave rings).
+    segments: np.ndarray | None = None
+
+
+def segment_crosses_any(p, q, segments) -> bool:
+    """Return ``True`` when segment ``p``-``q`` properly crosses a barrier.
+
+    ``segments`` is an ``(n, 4)`` array of ``x1, y1, x2, y2``.  Endpoint
+    touches and collinear overlaps are not treated as crossings: a node on a
+    trace is already a barrier node, and a sample exactly on a trace is
+    ambiguous and is handled separately.
+    """
+    if segments is None or len(segments) == 0:
+        return False
+
+    px, py = float(p[0]), float(p[1])
+    qx, qy = float(q[0]), float(q[1])
+
+    ax = segments[:, 0]
+    ay = segments[:, 1]
+    bx = segments[:, 2]
+    by = segments[:, 3]
+
+    # Bounding-box reject keeps the orientation test cheap for large layers.
+    box = (
+        (np.maximum(ax, bx) >= min(px, qx))
+        & (np.minimum(ax, bx) <= max(px, qx))
+        & (np.maximum(ay, by) >= min(py, qy))
+        & (np.minimum(ay, by) <= max(py, qy))
+    )
+    if not box.any():
+        return False
+
+    ax = ax[box]
+    ay = ay[box]
+    bx = bx[box]
+    by = by[box]
+    d1 = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+    d2 = (bx - ax) * (qy - ay) - (by - ay) * (qx - ax)
+    d3 = (qx - px) * (ay - py) - (qy - py) * (ax - px)
+    d4 = (qx - px) * (by - py) - (qy - py) * (bx - px)
+    return bool(np.any((d1 * d2 < 0.0) & (d3 * d4 < 0.0)))
 
 
 def _is_canceled(feedback) -> bool:
@@ -317,6 +361,7 @@ def build_fault_blocks(
     heave_mask: np.ndarray | None = None,
     feedback=None,
     heave_polygons_layer: QgsVectorLayer | None = None,
+    fault_gap: float = 0.0,
 ) -> FaultBlocks:
     """Build node barriers and fault-block labels from QGIS geometries.
 
@@ -328,9 +373,15 @@ def build_fault_blocks(
     polygon boundaries are marked as barrier nodes with a tolerance of 0.75 of
     a grid step.  This keeps the barrier continuous when a heave polygon is
     narrower than a grid cell and its interior misses every cell centre.
+
+    ``fault_gap`` optionally widens polyline faults into a NoData band of that
+    width (layer units) by marking nodes within half the gap of the trace.  A
+    value of ``0`` keeps the default behaviour: only nodes exactly on the
+    trace are NoData and the trace is represented by blocked grid edges.
     """
     rows = gridspec.nrows
     cols = gridspec.ncols
+    all_segments: list[tuple[float, float, float, float]] = []
 
     barrier = np.zeros((rows, cols), dtype=bool)
     if heave_mask is not None:
@@ -350,6 +401,7 @@ def build_fault_blocks(
 
     if heave_polygons_layer is not None:
         boundary_segments = list(_iter_polygon_segments(heave_polygons_layer))
+        all_segments.extend(boundary_segments)
         if boundary_segments:
             # 0.75 * step exceeds the greatest distance from any point in a
             # cell to its nearest node (step / sqrt(2)), so every boundary
@@ -368,20 +420,34 @@ def build_fault_blocks(
     if fault_lines_layer is not None:
         # Materialise the segment list once; it is used by both passes.
         segments = list(_iter_line_segments(fault_lines_layer))
+        all_segments.extend(segments)
         if feedback is not None:
             feedback.pushInfo(f"Fault segments: {len(segments)}")
 
-        _mark_fault_nodes(barrier, gridspec, segments, feedback=feedback)
+        gap_tolerance = 0.5 * float(fault_gap) if fault_gap > 0.0 else None
+        _mark_fault_nodes(
+            barrier,
+            gridspec,
+            segments,
+            feedback=feedback,
+            tolerance=gap_tolerance,
+        )
         _mark_edge_crossings(
             blocked_h, blocked_v, gridspec, segments, feedback=feedback
         )
 
     block_ids = _label_blocks(barrier, blocked_h, blocked_v, feedback=feedback)
+    segment_array = (
+        np.asarray(all_segments, dtype=float)
+        if all_segments
+        else np.empty((0, 4), dtype=float)
+    )
     return FaultBlocks(
         block_ids=block_ids,
         barrier=barrier,
         blocked_h=blocked_h,
         blocked_v=blocked_v,
+        segments=segment_array,
     )
 
 
@@ -396,9 +462,12 @@ def assign_point_blocks(
 ) -> np.ndarray:
     """Assign each sample to a fault block (``-1`` = unusable sample).
 
-    A sample gets the block of its nearest non-barrier node.  If several
-    equidistant valid nodes belong to different blocks the sample is ambiguous
-    (it lies on a fault) and is rejected.
+    A sample gets the block of its nearest non-barrier node that is visible
+    without crossing a fault trace.  The visibility test is important for
+    faults that end inside the grid: both sides share one connected block, so
+    the block id alone cannot tell them apart.  If several equidistant visible
+    nodes belong to different blocks the sample is ambiguous (it lies on a
+    fault) and is rejected.
     """
     xs = np.asarray(xs, dtype=float)
     ys = np.asarray(ys, dtype=float)
@@ -426,6 +495,7 @@ def assign_point_blocks(
     node_x = xmin + np.arange(cols) * step
     node_y = top_y - np.arange(rows) * step
     tol_d2 = max((step * 1e-6) ** 2, 1e-12)
+    segments = blocks.segments
 
     heave = None
     if heave_mask is not None:
@@ -469,7 +539,11 @@ def assign_point_blocks(
                 block = int(blocks.block_ids[r, c])
                 if block < 0:
                     continue
-                dx = node_x[c] - x
+                nx = node_x[c]
+                ny = node_y[r]
+                if segment_crosses_any((x, y), (nx, ny), segments):
+                    continue
+                dx = nx - x
                 d2 = dx * dx + dy * dy
                 if d2 < best_d2 - tol_d2:
                     best_d2 = d2

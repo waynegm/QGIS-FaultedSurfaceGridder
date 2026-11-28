@@ -51,6 +51,7 @@ class GriddingInputs:
     samples: PointSamples
     fault_lines: QgsVectorLayer | None = None
     fault_polygons: QgsVectorLayer | None = None
+    fault_gap: float = 0.0
 
 
 @dataclass
@@ -95,6 +96,15 @@ def add_common_parameters(algo: QgsProcessingAlgorithm) -> None:
             "Fault heave polygons (interiors become NoData)",
             [QgsProcessing.SourceType.TypeVectorPolygon],
             optional=True,
+        )
+    )
+    algo.addParameter(
+        QgsProcessingParameterNumber(
+            algo.FAULT_GAP,
+            "Fault gap width (layer units, 0 = no gap)",
+            QgsProcessingParameterNumber.Type.Double,
+            defaultValue=0.0,
+            minValue=0.0,
         )
     )
     algo.addParameter(
@@ -175,6 +185,11 @@ def load_gridding_inputs(
     fault_polygons = get_fault_polygons_layer(
         algo, parameters, context, target_crs, feedback
     )
+    fault_gap = 0.0
+    if hasattr(algo, "FAULT_GAP"):
+        fault_gap = algo.parameterAsDouble(
+            parameters, algo.FAULT_GAP, context
+        )
 
     return GriddingInputs(
         gridspec=gridspec,
@@ -182,6 +197,7 @@ def load_gridding_inputs(
         samples=samples,
         fault_lines=fault_lines,
         fault_polygons=fault_polygons,
+        fault_gap=fault_gap,
     )
 
 
@@ -199,6 +215,7 @@ def prepare_grid_level(
         heave_mask,
         feedback=feedback,
         heave_polygons_layer=inputs.fault_polygons,
+        fault_gap=inputs.fault_gap,
     )
     point_blocks = assign_point_blocks(
         inputs.samples.xs,
@@ -226,6 +243,7 @@ def prepare_grid_level(
         point_blocks,
         nodata_mask,
         feedback=feedback,
+        segments=blocks.segments,
     )
 
     return GridLevel(

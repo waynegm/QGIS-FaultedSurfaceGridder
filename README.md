@@ -138,6 +138,7 @@ Open **Processing → Toolbox**, expand **Gridding Methods**, and choose either
 | **Point value field** | Numeric attribute holding the horizon value (`Z`). |
 | **Fault traces** | Optional line layer. Traces become vertical discontinuities. |
 | **Fault heave polygons** | Optional polygon layer. Polygon interiors become NoData. |
+| **Fault gap width** | Optional NoData band width in layer units around polyline faults. Default `0` keeps exact edge blocking. |
 | **Grid extent** | Extent and CRS of the output grid. |
 | **Grid size** | Node spacing in layer units (default `100`). |
 | **Clip output to convex hull** | If enabled, nodes outside the samples' convex hull are NoData. |
@@ -161,8 +162,11 @@ The result is a single-band Float32 GeoTIFF:
 - The geotransform is shifted by half a cell so that each pixel centre falls
   exactly on a grid node.
 - NoData is `NaN`.
-- Fault-trace nodes, heave-polygon interiors, and (optionally) nodes outside
-  the convex hull are NoData.
+- Nodes exactly on a fault trace, inside heave polygons, and (optionally)
+  outside the convex hull are NoData. Set **Fault gap width** greater than
+  zero to widen polyline traces into an additional NoData band. Otherwise a
+  cell traversed by a fault is still gridded on each side; only the crossing
+  edges are blocked.
 
 ## How it works
 
@@ -176,9 +180,11 @@ weighted mean:
 w(d) = tanh(d) / d,  with w(0) = 1
 ```
 
-Only samples in the same fault block contribute, so values do not leak across
-faults. Nodes on fault traces, inside heave polygons, or outside the convex
-hull are masked out.
+A sample contributes only when it belongs to the node's fault block *and* the
+straight line between sample and node does not cross a fault trace. The
+visibility test matters for faults that end inside the grid: both sides share
+one connected block, so the block id alone cannot keep them apart. Nodes on
+fault traces, inside heave polygons, or outside the convex hull are masked out.
 
 ### Stage 2 – Iterative second-derivative optimisation
 
@@ -189,9 +195,10 @@ derivatives of the surface:
 - `d²/dxdy` has weight `√2`, following Eq. (6) of the paper.
 
 The system is assembled as a sparse least-squares problem and solved with
-`scipy.sparse.linalg.lsmr`. Stencils that cross a fault edge or use an
-inactive node are omitted, which decouples the fault blocks exactly as in the
-paper. Stage-1 values are hard constraints.
+`scipy.sparse.linalg.lsmr`, once per fault block. Stencils that cross a fault
+edge, use an inactive node, or mix nodes from different fault blocks are
+omitted, which decouples the blocks exactly as in the paper. Stage-1 values
+are hard constraints.
 
 Fault blocks are handled independently:
 
@@ -202,9 +209,10 @@ Fault blocks are handled independently:
 ### Multi-scale refinement
 
 The surface is solved coarse-to-fine. Coarse grids use every second (then
-every fourth, etc.) node of the fine grid, so their nodes are always a subset
-of the fine lattice. Each coarse result is bilinearly upsampled to initialise
-the next finer solve.
+every fourth, etc.) node of the fine grid, so their nodes are normally a
+subset of the fine lattice. Coarse values are upsampled separately for each
+fine fault block and are never used as an initial guess for a different block;
+fine blocks with no coarse support fall back to their block mean.
 
 Iterations are multiplied by the level factor (`iterations * 2**level`), so
 coarse levels receive proportionally more work for the large-scale structure.
@@ -240,9 +248,9 @@ top-level folder, and that QGIS is version 3.40 or newer. Then enable it under
 
 **The iterative solve stops at the iteration limit**
 
-Increase **Solver iterations at the finest scale**. The log reports the number
-of LSMR iterations and the stop code (`istop`), and warns when the limit is
-reached before convergence.
+Increase **Solver iterations at the finest scale**. The log reports the total
+LSMR iterations for each level and warns when a block reaches its iteration
+limit before convergence.
 
 ## Development
 
@@ -288,6 +296,8 @@ faulted_surface_gridder/
   inclined fault geometry is not modelled.
 - Fault blocks with insufficient data are either filled with their mean or
   left as NoData, with a warning.
+- A partial fault trace stops samples crossing it but does not by itself create
+  a NoData band. Use **Fault gap width** when a visible gap is required.
 - The iterative solver may need more than the default 100 fine-grid iterations
   for large or strongly faulted grids. Increase **Solver iterations** if the
   log reports that LSMR reached its limit.

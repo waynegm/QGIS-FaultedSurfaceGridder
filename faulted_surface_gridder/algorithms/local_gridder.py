@@ -15,6 +15,7 @@ class LocalGridder(QgsProcessingAlgorithm):
     Z_FIELD = "Z_FIELD"
     FAULT_LINES = "FAULT_LINES"
     FAULT_POLYGONS = "FAULT_POLYGONS"
+    FAULT_GAP = "FAULT_GAP"
     GRID_EXTENT = "GRID_EXTENT"
     GRID_STEP = "GRID_STEP"
     CLIP_TO_HULL = "CLIP_TO_HULL"
@@ -33,7 +34,16 @@ class LocalGridder(QgsProcessingAlgorithm):
         return 'gridding_methods'
 
     def shortHelpString(self):
-        return "Grid input data to adjacent grid nodes."
+        return (
+            "Fill grid nodes within one grid step of the input points using "
+            "tanh-distance weighted interpolation.\n\n"
+            "Fault traces, heave polygons and (optionally) the input convex "
+            "hull act as barriers.  Samples that would have to cross a fault "
+            "trace to reach a node are rejected, including across faults that "
+            "end inside the grid.  Set Fault gap width above zero to add a "
+            "NoData band along polyline traces; by default only nodes exactly "
+            "on a trace are NoData and the crossing edges are blocked."
+        )
 
     def createInstance(self):
         return LocalGridder()

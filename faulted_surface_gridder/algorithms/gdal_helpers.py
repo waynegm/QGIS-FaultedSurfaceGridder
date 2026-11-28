@@ -150,8 +150,11 @@ def write_geotiff(path, array, spec, crs):
     if crs.isValid():
         ds.SetProjection(crs.toWkt())
     band = ds.GetRasterBand(1)
+    # Set this before writing data: GDAL 4 replaces pixels equal to the
+    # previous nodata value (zero on a fresh band) when the nodata value is
+    # changed, which would turn legitimate zero elevations into NoData.
+    band.SetNoDataValue(float("nan"))
     data = np.asarray(array, dtype=np.float32)
     band.WriteArray(data)
-    band.SetNoDataValue(float("nan"))
     band.FlushCache()
     ds = None

@@ -33,6 +33,7 @@ class IterativeGridder(QgsProcessingAlgorithm):
     Z_FIELD = "Z_FIELD"
     FAULT_LINES = "FAULT_LINES"
     FAULT_POLYGONS = "FAULT_POLYGONS"
+    FAULT_GAP = "FAULT_GAP"
     GRID_EXTENT = "GRID_EXTENT"
     GRID_STEP = "GRID_STEP"
     CLIP_TO_HULL = "CLIP_TO_HULL"
@@ -60,8 +61,13 @@ class IterativeGridder(QgsProcessingAlgorithm):
             "the input data, then iteratively fills the remaining nodes by "
             "minimising the surface's second derivatives.  Fault traces, "
             "heave polygons and (optionally) the input convex hull act as "
-            "barriers.  Multi-scale refinement solves a coarse grid first "
-            "and uses it to initialise progressively finer grids.\n\n"
+            "barriers.  Partial fault traces are honoured by line-of-sight "
+            "filtering.  Set Fault gap width above zero to add a NoData band "
+            "along polyline traces; by default only nodes exactly on a trace "
+            "are NoData and the crossing edges are blocked.\n\n"
+            "Multi-scale refinement solves a coarse grid first and uses it "
+            "to initialise progressively finer grids.  A fine fault block is "
+            "only initialised from coarse values in the same block.\n\n"
             "Fault blocks with fewer than three independent data nodes are "
             "filled with their mean value; blocks with no data remain "
             "NoData.\n\n"
@@ -132,6 +138,7 @@ class IterativeGridder(QgsProcessingAlgorithm):
 
         previous = None
         previous_spec = None
+        previous_block_ids = None
         for level_index in range(levels - 1, -1, -1):
             if feedback.isCanceled():
                 raise QgsProcessingException("Iterative gridding cancelled")
@@ -154,7 +161,13 @@ class IterativeGridder(QgsProcessingAlgorithm):
 
             initial = None
             if previous is not None:
-                initial = upsample_grid(previous, previous_spec, level_spec)
+                initial = upsample_grid(
+                    previous,
+                    previous_spec,
+                    level_spec,
+                    fine_block_ids=level.blocks.block_ids,
+                    coarse_block_ids=previous_block_ids,
+                )
 
             # Coarse levels are small but carry the large-scale structure,
             # so give them proportionally more iterations to converge.
@@ -172,6 +185,7 @@ class IterativeGridder(QgsProcessingAlgorithm):
                 feedback=feedback,
             )
             previous_spec = level_spec
+            previous_block_ids = level.blocks.block_ids
 
             feedback.setProgress(100.0 * (levels - level_index) / levels)
 
