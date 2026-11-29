@@ -366,18 +366,22 @@ def build_fault_blocks(
     """Build node barriers and fault-block labels from QGIS geometries.
 
     ``heave_mask`` is the rasterised polygon-interior cell mask.  Its cells are
-    expanded to their corner nodes so the whole polygon interior, including its
-    boundary nodes, is NoData.
+    NoData nodes; nodes just outside the polygon are not barriers and can be
+    gridded.
 
     ``heave_polygons_layer`` optionally supplies the polygons themselves.  The
-    polygon boundaries are marked as barrier nodes with a tolerance of 0.75 of
-    a grid step.  This keeps the barrier continuous when a heave polygon is
-    narrower than a grid cell and its interior misses every cell centre.
+    polygon boundaries mark nodes essentially on the boundary as barrier nodes
+    and block grid edges crossed by the boundary.  This keeps thin heave
+    polygons (narrower than a grid cell, with no cell centre inside) from
+    merging the two sides into one block, while releasing adjacent nodes so
+    they can be gridded.
 
-    ``fault_gap`` optionally widens polyline faults into a NoData band of that
-    width (layer units) by marking nodes within half the gap of the trace.  A
-    value of ``0`` keeps the default behaviour: only nodes exactly on the
-    trace are NoData and the trace is represented by blocked grid edges.
+    ``fault_gap`` optionally widens polyline faults and heave polygon
+    boundaries into a NoData band of that width (layer units) by marking nodes
+    within half the gap of the trace or boundary.  A value of ``0`` keeps the
+    default behaviour: only nodes exactly on a trace or boundary are NoData
+    and the crossing edges are blocked; nodes just outside are live and can be
+    gridded.
     """
     rows = gridspec.nrows
     cols = gridspec.ncols
@@ -392,30 +396,36 @@ def build_fault_blocks(
                 f"({rows}, {cols})"
             )
         barrier |= heave
-        if cols > 1:
-            barrier[:, 1:] |= heave[:, :-1]
-            if rows > 1:
-                barrier[1:, 1:] |= heave[:-1, :-1]
-        if rows > 1:
-            barrier[1:, :] |= heave[:-1, :]
+
+    blocked_h = np.zeros((rows, max(cols - 1, 0)), dtype=bool)
+    blocked_v = np.zeros((max(rows - 1, 0), cols), dtype=bool)
 
     if heave_polygons_layer is not None:
         boundary_segments = list(_iter_polygon_segments(heave_polygons_layer))
         all_segments.extend(boundary_segments)
         if boundary_segments:
-            # 0.75 * step exceeds the greatest distance from any point in a
-            # cell to its nearest node (step / sqrt(2)), so every boundary
-            # point lies within tolerance of at least one marked node.
+            # Use fault_gap to widen the boundary NoData band, if set.
+            # When fault_gap > 0, mark nodes within half the gap of the
+            # polygon boundary (same logic as polyline traces).  When fault_gap
+            # is 0, use essentially zero tolerance so adjacent nodes are
+            # released and can be gridded.
+            heave_gap_tolerance = (
+                0.5 * float(fault_gap) if fault_gap > 0.0
+                else max(gridspec.step * 1e-6, 1e-9)
+            )
             _mark_fault_nodes(
                 barrier,
                 gridspec,
                 boundary_segments,
                 feedback=feedback,
-                tolerance=0.75 * gridspec.step,
+                tolerance=heave_gap_tolerance,
             )
-
-    blocked_h = np.zeros((rows, max(cols - 1, 0)), dtype=bool)
-    blocked_v = np.zeros((max(rows - 1, 0), cols), dtype=bool)
+            # Block grid edges crossed by polygon boundaries so thin slivers
+            # (narrower than a cell, with no cell centre inside) still keep
+            # the two sides separated in stage 2.
+            _mark_edge_crossings(
+                blocked_h, blocked_v, gridspec, boundary_segments, feedback=feedback
+            )
 
     if fault_lines_layer is not None:
         # Materialise the segment list once; it is used by both passes.

@@ -549,6 +549,10 @@ def test_process_algorithm_thin_heave_blocks_cross_fault_smoothing(tmp_path):
     result = _run_algorithm(tmp_path, points, FAULT_POLYGONS=heave)
 
     # The two sides stay at their own values; the fault is not smoothed over.
+    # Adjacent nodes next to the sliver are now gridded (released from the
+    # NoData band) but still only take samples from their own side.
     np.testing.assert_allclose(result[:, :2], 10.0, atol=1e-4)
     np.testing.assert_allclose(result[:, 4:], 20.0, atol=1e-4)
-    assert np.isnan(result[:, 2:4]).all()
+    np.testing.assert_allclose(result[:, 2], 10.0, atol=1e-4)
+    np.testing.assert_allclose(result[:, 3], 20.0, atol=1e-4)
+    assert np.isfinite(result[:, 2:4]).all()

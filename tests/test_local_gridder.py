@@ -179,14 +179,15 @@ def test_point_on_fault_is_ambiguous(gridspec):
     assert list(point_blocks) == [0, -1, 1]
 
 
-def test_heave_cell_marks_its_corner_nodes(gridspec):
+def test_heave_cell_marks_only_cell_node(gridspec):
     heave = np.zeros((5, 5), dtype=bool)
     heave[2, 2] = True
     blocks = build_fault_blocks(gridspec, None, heave)
     assert blocks.barrier[2, 2]
-    assert blocks.barrier[2, 3]
-    assert blocks.barrier[3, 2]
-    assert blocks.barrier[3, 3]
+    # Nodes just outside the heave cell are released so they can be gridded.
+    assert not blocks.barrier[2, 3]
+    assert not blocks.barrier[3, 2]
+    assert not blocks.barrier[3, 3]
     assert not blocks.barrier[1, 1]
 
 

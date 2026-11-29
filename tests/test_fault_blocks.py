@@ -45,7 +45,10 @@ def test_thin_heave_polygon_creates_continuous_barrier():
     assert not heave.any()
 
     blocks = build_fault_blocks(spec, None, heave, heave_polygons_layer=layer)
-    assert blocks.barrier[:, 5].all()
+    # No cell centre falls inside the sliver, so no node is a barrier from the
+    # interior mask; boundary nodes are essentially on the trace only.
+    assert not blocks.barrier.any()
+    # Grid edges crossed by the sliver still separate the two sides.
     assert blocks.block_ids[5, 2] != blocks.block_ids[5, 8]
 
 
